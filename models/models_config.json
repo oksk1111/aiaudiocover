@@ -1,0 +1,9 @@
+{
+  "user123_my_voice_model": {
+    "model_name": "my_voice_model",
+    "user_id": "user123",
+    "model_path": "models\\user123\\my_voice_model.pth",
+    "training_samples": 2,
+    "created_at": 1762107595.692539
+  }
+}
