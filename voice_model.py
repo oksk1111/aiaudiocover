@@ -22,6 +22,7 @@ import parselmouth
 from scipy import signal
 import torchcrepe
 from audio_processor import AudioProcessor
+from voice_converter_enhanced import EnhancedVoiceConverter
 
 # Configure ffmpeg path
 import platform
@@ -54,6 +55,7 @@ class VoiceCloner:
         self.models = {}
         self.model_configs = {}
         self.audio_processor = AudioProcessor(target_sr=target_sr, min_duration_minutes=10)
+        self.enhanced_converter = EnhancedVoiceConverter(target_sr=target_sr)
         
         # Try to load Demucs for vocal separation (optional)
         self.demucs_model = None
@@ -152,33 +154,42 @@ class VoiceCloner:
         """
         Separate vocals from music using Demucs (if available)
         
+        Args:
+            audio: Input audio (mono)
+            sr: Sample rate
+        
         Returns:
-            Vocal-only audio
+            Vocal-only audio (mono)
         """
         if self.demucs_model is None:
             return audio  # Return original if separation not available
         
         try:
-            # Prepare audio for Demucs
-            audio_torch = torch.from_numpy(audio).float().unsqueeze(0).unsqueeze(0)
+            # Demucs requires stereo input - duplicate mono to stereo
+            audio_stereo = np.stack([audio, audio])  # Shape: (2, samples)
+            audio_torch = torch.from_numpy(audio_stereo).float().unsqueeze(0)  # Shape: (1, 2, samples)
             
             # Resample to 44.1kHz for Demucs
             if sr != 44100:
-                audio_torch = torchaudio.transforms.Resample(sr, 44100)(audio_torch)
+                resampler = torchaudio.transforms.Resample(sr, 44100)
+                audio_torch = resampler(audio_torch)
             
             # Apply Demucs
             with torch.no_grad():
                 sources = self.demucs_apply(self.demucs_model, audio_torch.to(self.device), device=self.device)
             
-            # Extract vocals (index 3 in htdemucs)
-            vocals = sources[0, 3].cpu().numpy()
+            # Extract vocals (index 3 in htdemucs: drums=0, bass=1, other=2, vocals=3)
+            vocals_stereo = sources[0, 3].cpu().numpy()  # Shape: (2, samples)
+            
+            # Convert back to mono (average channels)
+            vocals_mono = np.mean(vocals_stereo, axis=0)
             
             # Resample back if needed
             if sr != 44100:
-                vocals = librosa.resample(vocals, orig_sr=44100, target_sr=sr)
+                vocals_mono = librosa.resample(vocals_mono, orig_sr=44100, target_sr=sr)
             
             print("  ✓ Vocals separated from music")
-            return vocals
+            return vocals_mono
         
         except Exception as e:
             print(f"  ⚠ Vocal separation failed, using original: {e}")
@@ -244,13 +255,29 @@ class VoiceCloner:
             for i, audio_file in enumerate(processed_files, 1):
                 print(f"  [{i}/{len(processed_files)}] Analyzing {Path(audio_file).name}...")
                 
-                audio, sr = librosa.load(audio_file, sr=self.target_sr, mono=True)
+                # Load as stereo first for vocal separation
+                audio_raw, sr = librosa.load(audio_file, sr=self.target_sr, mono=False)
+                
+                # Separate vocals if model is available (needs stereo input)
+                if self.demucs_model is not None:
+                    # Ensure stereo format
+                    if audio_raw.ndim == 1:
+                        audio_stereo = np.stack([audio_raw, audio_raw])
+                    else:
+                        audio_stereo = audio_raw
+                    
+                    # Average to mono for processing
+                    audio_mono = np.mean(audio_stereo, axis=0)
+                    audio = self._separate_vocals(audio_mono, int(sr))
+                else:
+                    # Convert to mono if not using separation
+                    if audio_raw.ndim == 1:
+                        audio = audio_raw
+                    else:
+                        audio = np.mean(audio_raw, axis=0)
+                
                 duration = len(audio) / sr
                 total_duration += duration
-                
-                # Separate vocals if model is available
-                if self.demucs_model is not None:
-                    audio = self._separate_vocals(audio, int(sr))
                 
                 # Extract pitch stats
                 pitch_stats = self._extract_pitch_stats(audio, int(sr))
@@ -354,22 +381,34 @@ class VoiceCloner:
             
             print(f"Using model: {model_name}")
             
-            # Load model data
-            model_data = torch.load(model_path, map_location=self.device)
+            # Load model data (weights_only=False for numpy objects)
+            model_data = torch.load(model_path, map_location=self.device, weights_only=False)
             target_pitch_stats = model_data['pitch_stats']
             
             print(f"Target voice - Mean F0: {target_pitch_stats['mean_f0']:.1f} Hz")
             
-            # Load source audio
+            # Load source audio (load as stereo first for vocal separation)
             print("\nLoading source audio...")
-            audio, sr = librosa.load(source_audio, sr=self.target_sr, mono=True)
-            duration = len(audio) / sr
-            print(f"Source duration: {duration:.1f}s")
+            audio_raw, sr = librosa.load(source_audio, sr=self.target_sr, mono=False)
             
-            # Separate vocals if available
+            # Separate vocals if available (needs stereo input)
             if self.demucs_model is not None:
                 print("\nSeparating vocals...")
+                # Convert to mono for processing
+                if audio_raw.ndim == 1:
+                    audio = audio_raw
+                else:
+                    audio = np.mean(audio_raw, axis=0)
                 audio = self._separate_vocals(audio, int(sr))
+            else:
+                # Convert to mono if not using separation
+                if audio_raw.ndim == 1:
+                    audio = audio_raw
+                else:
+                    audio = np.mean(audio_raw, axis=0)
+            
+            duration = len(audio) / sr
+            print(f"Source duration: {duration:.1f}s")
             
             # Extract source pitch
             print("\nExtracting source pitch...")
@@ -385,39 +424,46 @@ class VoiceCloner:
                 pitch_shift_value = pitch_shift if pitch_shift is not None else 0.0
                 print(f"Manual pitch shift: {pitch_shift_value:+.2f} semitones")
             
-            # Apply voice conversion
-            print("\nApplying voice conversion...")
+            # Apply enhanced voice conversion using WORLD vocoder
+            print("\nApplying enhanced voice conversion (WORLD vocoder)...")
             
-            # Method 1: Phase vocoder pitch shifting (better quality than librosa's default)
-            converted_audio = librosa.effects.pitch_shift(
-                audio, 
-                sr=int(sr), 
-                n_steps=pitch_shift_value,
-                n_fft=2048,
-                hop_length=512
+            try:
+                converted_audio = self.enhanced_converter.convert_voice(
+                    source_audio=audio,
+                    source_sr=int(sr),
+                    source_f0_mean=source_pitch_stats['mean_f0'],
+                    target_f0_mean=target_pitch_stats['mean_f0'],
+                    conversion_strength=index_rate,
+                    formant_shift=formant_shift,
+                    preserve_energy=True
+                )
+                
+                print("  ✓ Voice conversion completed with WORLD vocoder")
+            except Exception as e:
+                print(f"  ⚠ WORLD vocoder failed: {e}")
+                print("  Falling back to simple pitch shifting...")
+                
+                # Fallback to simple pitch shifting
+                converted_audio = librosa.effects.pitch_shift(
+                    audio, 
+                    sr=int(sr), 
+                    n_steps=pitch_shift_value,
+                    n_fft=2048,
+                    hop_length=512
+                )
+                
+                # Apply index rate (blend original and converted)
+                if index_rate < 1.0:
+                    converted_audio = (1 - index_rate) * audio + index_rate * converted_audio
+            
+            # Apply quality enhancement
+            print("  Applying quality enhancement...")
+            converted_audio = self.enhanced_converter.enhance_quality(
+                converted_audio,
+                int(sr),
+                apply_denoising=True,
+                apply_enhancement=True
             )
-            
-            # Method 2: Formant shifting if requested
-            if abs(formant_shift) > 0.01:
-                print(f"Applying formant shift: {formant_shift:+.2f}")
-                try:
-                    snd = parselmouth.Sound(converted_audio, sampling_frequency=sr)
-                    # Change formant by manipulating spectral envelope
-                    formant_factor = 2 ** (formant_shift)
-                    manipulation = parselmouth.praat.call(snd, "To Manipulation", 0.01, 75, 600)
-                    
-                    # Shift formants
-                    pitch_tier = parselmouth.praat.call(manipulation, "Extract pitch tier")
-                    parselmouth.praat.call([pitch_tier, manipulation], "Replace pitch tier")
-                    
-                    converted_snd = parselmouth.praat.call(manipulation, "Get resynthesis (overlap-add)")
-                    converted_audio = converted_snd.values[0]
-                except Exception as e:
-                    print(f"Formant shift failed, skipping: {e}")
-            
-            # Apply index rate (blend original and converted)
-            if index_rate < 1.0:
-                converted_audio = (1 - index_rate) * audio + index_rate * converted_audio
             
             # Normalize
             converted_audio = librosa.util.normalize(converted_audio)
@@ -431,7 +477,7 @@ class VoiceCloner:
             print(f"✓ VOICE CONVERSION COMPLETED SUCCESSFULLY")
             print(f"{'='*60}\n")
             
-            return True, f"Voice conversion completed! Duration: {duration:.1f}s, Pitch shift: {pitch_shift:+.2f} semitones"
+            return True, f"Voice conversion completed! Duration: {duration:.1f}s, Pitch shift: {pitch_shift_value:+.2f} semitones"
         
         except Exception as e:
             import traceback
